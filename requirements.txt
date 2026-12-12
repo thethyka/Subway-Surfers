@@ -1,0 +1,7 @@
+# mediapipe is pinned: newer releases removed the mp.solutions.pose API these scripts use.
+mediapipe==0.10.21
+opencv-python
+matplotlib
+pyautogui
+# Only needed for two-player mode (drives the two browser windows).
+playwright

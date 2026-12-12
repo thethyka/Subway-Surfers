@@ -1,9 +1,45 @@
+import sys
 import cv2
 import pyautogui
 from time import time
 from math import hypot
 import mediapipe as mp
 import matplotlib.pyplot as plt
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Tunables
+# ---------------------------------------------------------------------------------------------------------------------
+# How far (as a fraction of the camera frame height) your shoulders must rise above / drop below
+# your calibrated standing height to count as a jump / crouch.
+JUMP_THRESHOLD = 0.04
+CROUCH_THRESHOLD = 0.12
+
+# Wrist distance (as a fraction of the frame width) below which your hands count as "joined".
+HANDS_JOINED_THRESHOLD = 0.15
+
+# Consecutive frames needed to start the game (hands joined) and to restart/recalibrate mid-game (both hands above head).
+FRAMES_TO_START = 4
+FRAMES_TO_RESTART = 15
+
+# Where to click to focus/start the game. None = centre of the main screen
+# (keep the game window big / in the middle of the screen).
+CLICK_POSITION = None
+
+# No artificial delay after each simulated key press (pyautogui's default is 0.1s, which adds lag).
+pyautogui.PAUSE = 0
+
+
+def macos_accessibility_ok():
+    '''Returns False if we are on macOS and this process may not send key presses (Accessibility permission).'''
+    if sys.platform != 'darwin':
+        return True
+    try:
+        import ctypes
+        lib = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices')
+        lib.AXIsProcessTrusted.restype = ctypes.c_bool
+        return lib.AXIsProcessTrusted()
+    except Exception:
+        return True
 
 # Initialize MediaPipe Pose Class
 mp_pose = mp.solutions.pose
@@ -79,7 +115,7 @@ def checkHandsJoined(image, results, draw=False, display=False):
                                    left_wrist_landmark[1] - right_wrist_landmark[1]))
     
     # Compare the distance between the wrists with a appropriate threshold to check if both hands are joined.
-    if euclidean_distance < 200:
+    if euclidean_distance < HANDS_JOINED_THRESHOLD * width:
         
         # Set the hands status to joined.
         hand_status = 'Hands Joined'
@@ -147,25 +183,25 @@ def checkLeftRight(image, results, draw=False, display=False):
 
     # Retreive the x-corrdinate of the right shoulder landmark.
     right_x = int(results.pose_landmarks.landmark[mp_pose.PoseLandmark.LEFT_SHOULDER].x * width)
-    
+
     # Check if the person is at left that is when both shoulder landmarks x-corrdinates
     # are less than or equal to the x-corrdinate of the center of the image.
     if (right_x <= width//2 and left_x <= width//2):
-        
+
         # Set the person's position to left.
         horizontal_position = 'Left'
 
     # Check if the person is at right that is when both shoulder landmarks x-corrdinates
     # are greater than or equal to the x-corrdinate of the center of the image.
     elif (right_x >= width//2 and left_x >= width//2):
-        
+
         # Set the person's position to right.
         horizontal_position = 'Right'
-    
+
     # Check if the person is at center that is when right shoulder landmark x-corrdinate is greater than or equal to
     # and left shoulder landmark x-corrdinate is less than or equal to the x-corrdinate of the center of the image.
     elif (right_x >= width//2 and left_x <= width//2):
-        
+
         # Set the person's position to center.
         horizontal_position = 'Center'
         
@@ -222,8 +258,8 @@ def checkJumpCrouch(image, results, MID_Y=250, draw=False, display=False):
     actual_mid_y = abs(right_y + left_y) // 2
     
     # Calculate the upper and lower bounds of the threshold.
-    lower_bound = MID_Y-15
-    upper_bound = MID_Y+100
+    lower_bound = MID_Y - int(JUMP_THRESHOLD * height)
+    upper_bound = MID_Y + int(CROUCH_THRESHOLD * height)
     
     # Check if the person has jumped that is when the y-coordinate of the mid-point 
     # of both shoulders is less than the lower bound.
@@ -270,12 +306,66 @@ def checkJumpCrouch(image, results, MID_Y=250, draw=False, display=False):
 
 
 # Initialize the VideoCapture object to read from the webcam.
-camera_video = cv2.VideoCapture(0)
-camera_video.set(3,1280)
-camera_video.set(4,960)
+# Macs can expose several cameras (built-in FaceTime camera, an iPhone via Continuity Camera, ...) and some of them
+# deliver black frames when not in use, so try each one and keep the first that shows an actual picture.
+# Set the CAMERA_INDEX environment variable (e.g. CAMERA_INDEX=1) to force a specific camera.
+import os
 
-# Create named window for resizing purposes.
-cv2.namedWindow('Subway Surfers with Pose Detection', cv2.WINDOW_NORMAL)
+def open_camera(index):
+    cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION) if sys.platform == 'darwin' else cv2.VideoCapture(index)
+    cap.set(3, 1280)
+    cap.set(4, 720)
+    return cap
+
+def camera_shows_picture(cap, tries=40):
+    # Cameras often send a few dark frames while warming up, so give each one a moment.
+    for _ in range(tries):
+        ok, test_frame = cap.read()
+        if ok and test_frame is not None and test_frame.mean() > 10:
+            return True
+    return False
+
+camera_video = None
+if os.environ.get('CAMERA_INDEX'):
+    camera_video = open_camera(int(os.environ['CAMERA_INDEX']))
+else:
+    for index in range(4):
+        cap = open_camera(index)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        if camera_shows_picture(cap):
+            print(f'Using camera #{index}')
+            camera_video = cap
+            break
+        print(f'Camera #{index} only shows a black picture, trying the next one...')
+        cap.release()
+
+if camera_video is None or not camera_video.isOpened():
+    print('\n[!] Could not open the webcam.')
+    if sys.platform == 'darwin':
+        print('    Allow camera access for the app you launched this from (e.g. Terminal):')
+        print('    System Settings > Privacy & Security > Camera, then quit and reopen that app.')
+    sys.exit(1)
+
+if not macos_accessibility_ok():
+    print('\n[!] This app is not allowed to send key presses, so the game will NOT move.')
+    print('    System Settings > Privacy & Security > Accessibility: enable the app you launched this from')
+    print('    (e.g. Terminal), then quit and reopen it.\n')
+
+screen_width, screen_height = pyautogui.size()
+if CLICK_POSITION is None:
+    CLICK_POSITION = (screen_width // 2, screen_height // 2)
+
+# Create named window for resizing purposes: a small preview in the top-right corner so it doesn't cover the game.
+WINDOW_NAME = 'Subway Surfers with Pose Detection'
+cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+cv2.resizeWindow(WINDOW_NAME, 640, 360)
+cv2.moveWindow(WINDOW_NAME, screen_width - 650, 30)
+try:
+    cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
+except Exception:
+    pass
  
 # Initialize a variable to store the time of the previous frame.
 time1 = 0
@@ -298,7 +388,10 @@ MID_Y = None
 counter = 0
 
 # Initialize the number of consecutive frames on which we want to check if person hands joined before starting the game.
-num_of_frames = 4
+num_of_frames = FRAMES_TO_START
+
+# Counter for joined hands while the game is running (used to restart after a crash and recalibrate).
+restart_counter = 0
 
 # Iterate until the webcam is accessed successfully.
 while camera_video.isOpened():
@@ -324,25 +417,46 @@ while camera_video.isOpened():
         
         # Check if the game has started
         if game_started:
-            
+
+            # Both hands raised above the head for a while during the game = restart (after a crash) and recalibrate.
+            # (Not "hands joined": relaxed arms can look joined from far away, which wrongly reset the lane count
+            # mid-run and made the character run into the wall.)
+            landmarks = results.pose_landmarks.landmark
+            nose_y = landmarks[mp_pose.PoseLandmark.NOSE].y
+            hands_up = (landmarks[mp_pose.PoseLandmark.LEFT_WRIST].y < nose_y and
+                        landmarks[mp_pose.PoseLandmark.RIGHT_WRIST].y < nose_y)
+            if hands_up:
+                restart_counter += 1
+                cv2.putText(frame, f'Restart: {restart_counter}/{FRAMES_TO_RESTART}', (10, 70),
+                            cv2.FONT_HERSHEY_PLAIN, 2, (0, 255, 255), 3)
+                if restart_counter == FRAMES_TO_RESTART:
+                    left_y = int(results.pose_landmarks.landmark[mp_pose.PoseLandmark.RIGHT_SHOULDER].y * frame_height)
+                    right_y = int(results.pose_landmarks.landmark[mp_pose.PoseLandmark.LEFT_SHOULDER].y * frame_height)
+                    MID_Y = abs(right_y + left_y) // 2
+                    x_pos_index = 1
+                    y_pos_index = 1
+                    pyautogui.press('space')  # restart the game after a crash
+            else:
+                restart_counter = 0
+
             # Get horizontal position of the person in the frame.
             frame, horizontal_position = checkLeftRight(frame, results, draw=True)
-            
+
             # Check if the person has moved to left from center or to center from right.
             if (horizontal_position=='Left' and x_pos_index!=0) or (horizontal_position=='Center' and x_pos_index==2):
-                
+
                 # Press the left arrow key.
                 pyautogui.press('left')
-                
+
                 # Update the horizontal position index of the character.
-                x_pos_index -= 1               
+                x_pos_index -= 1
 
             # Check if the person has moved to Right from center or to center from left.
             elif (horizontal_position=='Right' and x_pos_index!=2) or (horizontal_position=='Center' and x_pos_index==0):
-                
+
                 # Press the right arrow key.
                 pyautogui.press('right')
-                
+
                 # Update the horizontal position index of the character.
                 x_pos_index += 1
             
@@ -377,11 +491,8 @@ while camera_video.isOpened():
                     # Calculate the intial y-coordinate of the mid-point of both shoulders of the person.
                     MID_Y = abs(right_y + left_y) // 2
 
-                    # Move to 1300, 800, then click the left mouse button to start the game.
-                    pyautogui.click(x=1300, y=800, button='left')
-                
-                else:
-                    pyautogui.press('space')
+                    # Click on the game (centre of the screen by default) to focus it and start the run.
+                    pyautogui.click(x=CLICK_POSITION[0], y=CLICK_POSITION[1], button='left')
 
 
             # Otherwise if the left and right hands are not joined.        
@@ -425,7 +536,13 @@ while camera_video.isOpened():
     else:
         # Update the counter value to zero.
         counter = 0
-        
+
+        # Tell the player what to do when nobody is visible.
+        cv2.putText(frame, 'NO PERSON DETECTED - step back so your', (5, frame_height - 50), cv2.FONT_HERSHEY_PLAIN,
+                    2, (0, 0, 255), 3)
+        cv2.putText(frame, 'head, shoulders and hands are in view', (5, frame_height - 10), cv2.FONT_HERSHEY_PLAIN,
+                    2, (0, 0, 255), 3)
+
     # Calculate the frames updates in one second
     
     # Set the time for this frame to the current time.
@@ -447,13 +564,13 @@ while camera_video.isOpened():
     #----------------------------------------------------------------------------------------------------------------------
     
     # Display the frame.            
-    cv2.imshow('Subway Surfers with Pose Detection', frame)
+    cv2.imshow(WINDOW_NAME, frame)
     
     # Wait for 1ms. If a a key is pressed, retreive the ASCII code of the key.
     k = cv2.waitKey(1) & 0xFF    
     
     # Check if 'ESC' is pressed and break the loop.
-    if(k == 27):
+    if(k == 27 or k == ord('q')):
         break
 
 # Release the VideoCapture Object and close the windows.                  
